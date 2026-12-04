@@ -208,6 +208,13 @@
     (output-summary! out "Installed" "24 libraries" 192.4)
     (check-equal? (esc 'e "[1;32m   Installed" 'e "[0m 24 libraries  3 m 12 s\n") (take))))
 
+(test "seconds that round up to a minute print as that minute"
+  (let-values ([(out take) (string-output plain-caps 80 (output-options))])
+    (output-summary! out "Built" "a" 59.94)
+    (output-summary! out "Built" "b" 59.96)
+    (output-summary! out "Built" "c" 119.97)
+    (check-equal? "       Built a  59.9 s\n       Built b  1 m 0 s\n       Built c  2 m 0 s\n" (take))))
+
 (test "the log callback prints warnings and worse, not information or step events"
   (let-values ([(out take) (string-output live-caps 80 (output-options))])
     (parameterize ([current-log-callback (output-log-callback out)])

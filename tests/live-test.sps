@@ -22,6 +22,36 @@
         (check (contains? "from a thread 1\n" text))
         (check (contains? "partial\n" text))))))
 
+(test "lines written in pieces by eight threads at once arrive whole, each thread's in order"
+  (let-values ([(out take) (string-output ascii-live-caps 80 (output-options))])
+    (call-with-progress out
+      (lambda ()
+        (for-each thread-join
+          (map (lambda (t)
+                 (fork-thread
+                   (lambda ()
+                     (do ([i 0 (+ i 1)]) ((= i 1000))
+                       (fprintf (current-error-port) "thread ~a line ~a end\n" t i)))))
+               (iota 8)))))
+    (let ([next (make-vector 8 0)] [bad 0])
+      (let loop ([lines (let split ([text (strip-sequences (take))] [start 0] [i 0] [acc '()])
+                          (cond
+                            [(= i (string-length text)) (reverse acc)]
+                            [(char=? (string-ref text i) #\newline)
+                             (split text (+ i 1) (+ i 1) (cons (substring text start i) acc))]
+                            [else (split text start (+ i 1) acc)]))])
+        (unless (null? lines)
+          (let* ([p (open-string-input-port (car lines))]
+                 [words (let read-all ([acc '()]) (let ([d (get-datum p)]) (if (eof-object? d) (reverse acc) (read-all (cons d acc)))))])
+            (if (and (= (length words) 5) (eq? (car words) 'thread) (eq? (list-ref words 4) 'end)
+                     (fixnum? (cadr words)) (< -1 (cadr words) 8)
+                     (eqv? (list-ref words 3) (vector-ref next (cadr words))))
+                (vector-set! next (cadr words) (+ 1 (vector-ref next (cadr words))))
+                (set! bad (+ bad 1))))
+          (loop (cdr lines))))
+      (check-equal? 0 bad)
+      (check-equal? (make-vector 8 1000) next))))
+
 (test "a plain output leaves the ports alone"
   (let-values ([(out take) (string-output plain-caps 80 (output-options))])
     (let ([before (current-error-port)])

@@ -51,23 +51,32 @@
           '("a line from the program" "      Tested b  T" "       Built a  T" "    Finished 2 steps  T")
           (map normalize-durations (screen-lines terminal)))))))
 
+(define (wide-note-redraws terminal)
+  (let-values ([(out take) (string-output live-caps 30 (output-options))])
+    (call-with-step out "Building" "Built" "編譯"
+      (lambda (a)
+        (step-note! a "編譯中編譯中😀😀編譯中")
+        (call-with-step out "Testing" "Tested" "テスト"
+          (lambda (b)
+            (do ([i 0 (+ i 1)]) ((= i 20))
+              (step-note! b (format "⚠\xFE0F;⚠\xFE0F;⚠\xFE0F; ~a 中文字符串 🫠 e\x301;" i))
+              (output-redraw! out)
+              (feed! terminal (take))
+              (check-equal? 2 (length (screen-lines terminal))))))))
+    (feed! terminal (take))
+    (check-equal? '("      Tested テスト  T" "       Built 編譯  T")
+      (map normalize-durations (screen-lines terminal)))))
+
 (test "a note of wide characters never wraps a region row, over 20 redraws"
+  (call-with-screen 30 8 wide-note-redraws))
+
+;; Mode 2027 makes the terminal draw a character and its emoji selector as
+;; one cluster, two columns wide, as Ghostty does by default.
+(test "nor with grapheme clustering on"
   (call-with-screen 30 8
     (lambda (terminal)
-      (let-values ([(out take) (string-output live-caps 30 (output-options))])
-        (call-with-step out "Building" "Built" "編譯"
-          (lambda (a)
-            (step-note! a "編譯中編譯中😀😀編譯中")
-            (call-with-step out "Testing" "Tested" "テスト"
-              (lambda (b)
-                (do ([i 0 (+ i 1)]) ((= i 20))
-                  (step-note! b (format "~a 中文字符串 🫠 e\x301;" i))
-                  (output-redraw! out)
-                  (feed! terminal (take))
-                  (check-equal? 2 (length (screen-lines terminal))))))))
-        (feed! terminal (take))
-        (check-equal? '("      Tested テスト  T" "       Built 編譯  T")
-          (map normalize-durations (screen-lines terminal)))))))
+      (feed! terminal (esc 'e "[?2027h"))
+      (wide-note-redraws terminal))))
 
 (test "a resize to more than half the columns leaves at most one stale row per region row"
   (call-with-screen 40 12

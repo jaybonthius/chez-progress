@@ -100,7 +100,7 @@
     (let ([tenths (exact (round (* seconds 10)))])
       (if (< tenths 600)
           (format "~d.~d s" (quotient tenths 10) (remainder tenths 10))
-          (let ([whole (exact (floor seconds))])
+          (let ([whole (quotient tenths 10)])
             (format "~d m ~d s" (quotient whole 60) (remainder whole 60))))))
 
   (define (now) (current-time 'time-monotonic))
@@ -325,7 +325,7 @@
   (define (ticker-failed! out c)
     (with-mutex (output-mutex out)
       (output-drawing?-set! out #f)
-      (guard (c [(i/o-error? c) (void)])
+      (guard (e [(i/o-error? e) (void)])
         (let ([port (output-port out)])
           (erase-region! out)
           (display-condition c port)
@@ -352,34 +352,47 @@
   ;; Writes from other code would land inside the region; while it is live,
   ;; whole lines written to these ports are printed above it instead. The
   ;; port has no buffer and takes a lock, as the console ports do, since
-  ;; every thread forked inside shares it.
+  ;; every thread forked inside shares it; each thread's unfinished line is
+  ;; kept apart, since a write such as fprintf arrives in pieces.
   (define (make-line-port out name)
-    (let-values ([(pending take) (open-string-output-port)])
-      (let ([mutex (make-mutex)])
-        (define (put! s count)
+    (let ([mutex (make-mutex)] [pending (make-eqv-hashtable)])
+      (define (thread-pending)
+        (let ([id (get-thread-id)])
+          (or (hashtable-ref pending id #f)
+              (let-values ([(port take) (open-string-output-port)])
+                (let ([entry (cons port take)])
+                  (hashtable-set! pending id entry)
+                  entry)))))
+      (define (put! s count)
+        (let* ([entry (thread-pending)] [port (car entry)] [take (cdr entry)])
           (let loop ([i 0] [from 0])
             (cond
-              [(fx= i count) (put-string pending s from (fx- i from))]
+              [(fx= i count) (put-string port s from (fx- i from))]
               [(char=? (string-ref s i) #\newline)
-               (put-string pending s from (fx- i from))
+               (put-string port s from (fx- i from))
                (output-line! out (take))
                (loop (fx+ i 1) (fx+ i 1))]
-              [else (loop (fx+ i 1) from)])))
-        (values
-          (make-output-port
-            (lambda (message . arguments)
-              (with-mutex mutex
-                (case message
-                  [(write-char) (put! (string (car arguments)) 1)]
-                  [(block-write) (put! (cadr arguments) (caddr arguments))]
-                  [(flush-output-port clear-output-port close-port) (void)]
-                  [(port-name) name]
-                  [else (assertion-violation name "operation not supported" message)])))
-            "")
-          (lambda ()
+              [else (loop (fx+ i 1) from)]))))
+      (values
+        (make-output-port
+          (lambda (message . arguments)
             (with-mutex mutex
-              (let ([rest (take)])
-                (unless (string=? rest "") (output-line! out rest)))))))))
+              (case message
+                [(write-char) (put! (string (car arguments)) 1)]
+                [(block-write) (put! (cadr arguments) (caddr arguments))]
+                [(flush-output-port clear-output-port close-port) (void)]
+                [(port-name) name]
+                [else (assertion-violation name "operation not supported" message)])))
+          "")
+        (lambda ()
+          (with-mutex mutex
+            (let-values ([(ids entries) (hashtable-entries pending)])
+              (vector-for-each
+                (lambda (entry)
+                  (let ([rest ((cdr entry))])
+                    (unless (string=? rest "") (output-line! out rest))))
+                entries))
+            (hashtable-clear! pending))))))
 
   (define (call-with-progress out thunk)
     (define who 'call-with-progress)
@@ -392,14 +405,14 @@
             (when (output-progress? out) (assertion-violation who "already showing progress" out))
             (output-progress?-set! out #t)
             (output-unredirected-set! out (cons (current-error-port) (current-output-port))))
-          (let-values ([(error-port flush-error) (make-line-port out "progress error")]
-                       [(output-port flush-output)
+          (let-values ([(stderr-lines flush-stderr) (make-line-port out "progress error")]
+                       [(stdout-lines flush-stdout)
                         (if (tty? 1) (make-line-port out "progress output") (values (current-output-port) void))])
             (let ([ticker (fork-thread (lambda () (run-ticker out wake (lambda () stop?))))])
               (dynamic-wind
                 void
                 (lambda ()
-                  (parameterize ([current-error-port error-port] [current-output-port output-port])
+                  (parameterize ([current-error-port stderr-lines] [current-output-port stdout-lines])
                     (thunk)))
                 (lambda ()
                   (unless finished?
@@ -408,8 +421,8 @@
                       (set! stop? #t)
                       (condition-signal wake))
                     (thread-join ticker)
-                    (flush-error)
-                    (flush-output)
+                    (flush-stderr)
+                    (flush-stdout)
                     (with-mutex mutex
                       (erase-region! out)
                       (output-shown?-set! out #f)
