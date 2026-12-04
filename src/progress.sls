@@ -2,8 +2,8 @@
   (export
     make-output output? output-live?
     output-option output-options
-    call-with-progress
-    call-with-step
+    call-with-progress start-progress! stop-progress!
+    call-with-step start-step finish-step! fail-step!
     step-note! step-count! step-log-path!
     output-line! output-summary!
     output-redraw!
@@ -23,7 +23,7 @@
       (mutable suspended)
       (mutable queued)
       (mutable frame)
-      (mutable progress?)
+      (mutable ticker)
       (mutable unredirected)))
 
   (define-record-type (step %make-step step?)
@@ -33,7 +33,12 @@
       (mutable notes)
       (mutable done)
       (mutable total)
-      (mutable log-path)))
+      (mutable log-path)
+      (mutable ended?)))
+
+  (define-record-type ticker
+    (nongenerative) (sealed #t)
+    (fields wake (mutable thread) (mutable stopped?)))
 
   (define (check-output who out)
     (unless (output? out) (assertion-violation who "not an output" out)))
@@ -255,49 +260,68 @@
   ;; through this output.
   (define (end-step! step ending raised)
     (let ([out (step-output step)] [seconds (seconds-since (step-start step))])
-      (let ([log-path
-             (with-mutex (output-mutex out)
-               (output-steps-set! out (remq step (output-steps out)))
-               (write-lines! out
-                 (case ending
-                   [(finish) (if (output-quiet? out) '() (list (done-line step seconds)))]
-                   [(fail) (failure-lines step seconds)]
-                   [else '()]))
-               (step-log-path step))])
-        (case ending
-          [(finish)
-           (send-log INFO (string-append (step-done-verb step) " " (step-subject step))
-             'STEP "finish" 'SUBJECT (step-subject step) 'SECONDS (seconds-field seconds) 'LOG log-path)]
-          [(fail)
-           (send-log ERROR (string-append "Failed " (step-subject step))
-             'STEP "fail" 'SUBJECT (step-subject step) 'SECONDS (seconds-field seconds) 'LOG log-path
-             'CONDITION raised)]))))
+      (let-values ([(ended? log-path)
+                    (with-mutex (output-mutex out)
+                      (if (step-ended? step)
+                          (values #f #f)
+                          (begin
+                            (step-ended?-set! step #t)
+                            (output-steps-set! out (remq step (output-steps out)))
+                            (write-lines! out
+                              (case ending
+                                [(finish) (if (output-quiet? out) '() (list (done-line step seconds)))]
+                                [(fail) (failure-lines step seconds)]
+                                [else '()]))
+                            (values #t (step-log-path step)))))])
+        (when ended?
+          (case ending
+            [(finish)
+             (send-log INFO (string-append (step-done-verb step) " " (step-subject step))
+               'STEP "finish" 'SUBJECT (step-subject step) 'SECONDS (seconds-field seconds) 'LOG log-path)]
+            [(fail)
+             (send-log ERROR (string-append "Failed " (step-subject step))
+               'STEP "fail" 'SUBJECT (step-subject step) 'SECONDS (seconds-field seconds) 'LOG log-path
+               'CONDITION raised)]))
+        ended?)))
+
+  (define (open-step who out verb done-verb subject)
+    (check-output who out)
+    (check-string who verb)
+    (check-string who done-verb)
+    (check-string who subject)
+    (let ([step (%make-step out (clean verb) (clean done-verb) (clean subject) (now) #f '() #f #f #f #f)])
+      (with-mutex (output-mutex out)
+        (output-steps-set! out (append (output-steps out) (list step)))
+        (unless (or (output-drawing? out) (output-quiet? out))
+          (write-lines! out (list (start-line step)))))
+      (send-log INFO (string-append (step-verb step) " " (step-subject step))
+        'STEP "start" 'SUBJECT (step-subject step))
+      step))
+
+  (define (start-step out verb done-verb subject)
+    (open-step 'start-step out verb done-verb subject))
+
+  (define (finish-step! step)
+    (check-step 'finish-step! step)
+    (unless (end-step! step 'finish #f)
+      (assertion-violation 'finish-step! "the step has ended" step)))
+
+  (define (fail-step! step raised)
+    (check-step 'fail-step! step)
+    (unless (end-step! step 'fail raised)
+      (assertion-violation 'fail-step! "the step has ended" step)))
 
   ;; A guard would catch the raise and take the caller's continuation; the
   ;; handler only records it and passes it on, so the caller's own handlers
   ;; see the same condition, and a warning passes untouched. A guard with no
   ;; clause for the condition re-enters the body to raise it again, so the
-  ;; winder ends the step only the first time it runs.
+  ;; winder runs again, after the step has ended.
   (define (call-with-step out verb done-verb subject proc)
-    (define who 'call-with-step)
-    (check-output who out)
-    (check-string who verb)
-    (check-string who done-verb)
-    (check-string who subject)
-    (check-procedure who proc)
-    (let ([step (%make-step out (clean verb) (clean done-verb) (clean subject) (now) #f '() #f #f #f)]
-          [returned? #f]
-          [failure #f]
-          [ended? #f])
-      (with-mutex (output-mutex out)
-        (output-steps-set! out (append (output-steps out) (list step)))
-        (unless (or (output-drawing? out) (output-quiet? out))
-          (write-lines! out (list (start-line step)))))
+    (check-procedure 'call-with-step proc)
+    (let ([step (open-step 'call-with-step out verb done-verb subject)] [returned? #f] [failure #f])
       (dynamic-wind
         void
         (lambda ()
-          (send-log INFO (string-append (step-verb step) " " (step-subject step))
-            'STEP "start" 'SUBJECT (step-subject step))
           (call-with-values
             (lambda ()
               (with-exception-handler
@@ -310,12 +334,10 @@
               (set! returned? #t)
               (apply values results))))
         (lambda ()
-          (unless ended?
-            (set! ended? #t)
-            (cond
-              [returned? (end-step! step 'finish #f)]
-              [failure (end-step! step 'fail (car failure))]
-              [else (end-step! step 'leave #f)]))))))
+          (cond
+            [returned? (end-step! step 'finish #f)]
+            [failure (end-step! step 'fail (car failure))]
+            [else (end-step! step 'leave #f)])))))
 
   (define first-draw (make-time 'time-duration 500000000 0))
   (define tick (make-time 'time-duration 200000000 0))
@@ -334,15 +356,15 @@
 
   ;; A thread that ends on an error says nothing, and a stopped ticker
   ;; would leave a frozen region; the output turns plain instead.
-  (define (run-ticker out wake stopped?)
+  (define (run-ticker out ticker)
     (guard (c [#t (ticker-failed! out c)])
       (with-mutex (output-mutex out)
         (let loop ([deadline (later first-draw)])
-          (unless (stopped?)
+          (unless (ticker-stopped? ticker)
             (let ([t (now)])
               (cond
                 [(time<? t deadline)
-                 (condition-wait wake (output-mutex out) (time-difference deadline t))
+                 (condition-wait (ticker-wake ticker) (output-mutex out) (time-difference deadline t))
                  (loop deadline)]
                 [else
                  (when (fx= (output-suspended out) 0)
@@ -394,40 +416,60 @@
                 entries))
             (hashtable-clear! pending))))))
 
+  (define (begin-progress! who out)
+    (with-mutex (output-mutex out)
+      (when (output-ticker out) (assertion-violation who "already showing progress" out))
+      (let ([ticker (make-ticker (make-condition) #f #f)])
+        (output-ticker-set! out ticker)
+        (ticker-thread-set! ticker (fork-thread (lambda () (run-ticker out ticker)))))))
+
+  (define (start-progress! out)
+    (check-output 'start-progress! out)
+    (when (output-drawing? out)
+      (begin-progress! 'start-progress! out)))
+
+  ;; The region is erased only once the ticker has ended, so no frame is
+  ;; drawn after it.
+  (define (stop-progress! out)
+    (check-output 'stop-progress! out)
+    (let ([ticker (with-mutex (output-mutex out)
+                    (let ([ticker (output-ticker out)])
+                      (when ticker
+                        (output-ticker-set! out #f)
+                        (ticker-stopped?-set! ticker #t)
+                        (condition-signal (ticker-wake ticker)))
+                      ticker))])
+      (when ticker
+        (thread-join (ticker-thread ticker))
+        (with-mutex (output-mutex out)
+          (erase-region! out)
+          (output-shown?-set! out #f)))))
+
   (define (call-with-progress out thunk)
     (define who 'call-with-progress)
     (check-output who out)
     (check-procedure who thunk)
     (if (not (output-drawing? out))
         (thunk)
-        (let ([mutex (output-mutex out)] [wake (make-condition)] [stop? #f] [finished? #f])
+        (let ([mutex (output-mutex out)] [finished? #f])
+          (begin-progress! who out)
           (with-mutex mutex
-            (when (output-progress? out) (assertion-violation who "already showing progress" out))
-            (output-progress?-set! out #t)
             (output-unredirected-set! out (cons (current-error-port) (current-output-port))))
           (let-values ([(stderr-lines flush-stderr) (make-line-port out "progress error")]
                        [(stdout-lines flush-stdout)
                         (if (tty? 1) (make-line-port out "progress output") (values (current-output-port) void))])
-            (let ([ticker (fork-thread (lambda () (run-ticker out wake (lambda () stop?))))])
-              (dynamic-wind
-                void
-                (lambda ()
-                  (parameterize ([current-error-port stderr-lines] [current-output-port stdout-lines])
-                    (thunk)))
-                (lambda ()
-                  (unless finished?
-                    (set! finished? #t)
-                    (with-mutex mutex
-                      (set! stop? #t)
-                      (condition-signal wake))
-                    (thread-join ticker)
-                    (flush-stderr)
-                    (flush-stdout)
-                    (with-mutex mutex
-                      (erase-region! out)
-                      (output-shown?-set! out #f)
-                      (output-unredirected-set! out #f)
-                      (output-progress?-set! out #f))))))))))
+            (dynamic-wind
+              void
+              (lambda ()
+                (parameterize ([current-error-port stderr-lines] [current-output-port stdout-lines])
+                  (thunk)))
+              (lambda ()
+                (unless finished?
+                  (set! finished? #t)
+                  (flush-stderr)
+                  (flush-stdout)
+                  (with-mutex mutex (output-unredirected-set! out #f))
+                  (stop-progress! out))))))))
 
   (define (call-with-output-suspended out thunk)
     (define who 'call-with-output-suspended)

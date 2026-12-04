@@ -64,6 +64,36 @@
       (check (assertion-violation? c)))
     (check-equal? 'again (call-with-progress out (lambda () 'again)))))
 
+(test "start-progress! redraws the region from a thread until stop-progress!, a call of its own, erases it"
+  (let-values ([(out take) (string-output ascii-live-caps 80 (output-options))])
+    (start-progress! out)
+    (let ([step (start-step out "Building" "Built" "x")] [text ""])
+      (let wait ()
+        (set! text (string-append text (take)))
+        (unless (contains? "Building" text)
+          (sleep (make-time 'time-duration 10000000 0))
+          (wait)))
+      (stop-progress! out)
+      (stop-progress! out)
+      (set! text (string-append text (take)))
+      (check (string=? (string-append "\r" (esc 'e "[J"))
+                       (substring text (- (string-length text) 4) (string-length text))))
+      (finish-step! step)
+      (check-equal? "       Built x  T\n" (normalize-durations (strip-sequences (take)))))))
+
+(test "start-progress! refuses an output already showing progress, and does nothing on a plain one"
+  (let-values ([(out take) (string-output ascii-live-caps 80 (output-options))])
+    (start-progress! out)
+    (check (assertion-violation? (guard (c [#t c]) (start-progress! out) #f)))
+    (check (assertion-violation? (guard (c [#t c]) (call-with-progress out void) #f)))
+    (stop-progress! out)
+    (check-equal? 'again (call-with-progress out (lambda () 'again))))
+  (let-values ([(out take) (string-output plain-caps 80 (output-options))])
+    (start-progress! out)
+    (start-progress! out)
+    (stop-progress! out)
+    (check-equal? "" (take))))
+
 (test "a ticker that fails turns the output plain and reports the condition once"
   (let-values ([(port take) (open-string-output-port)])
     (let ([out (make-output port ascii-live-caps

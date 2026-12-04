@@ -178,6 +178,58 @@
     (check-equal? (string-append "| " (bold "  Building") " x T" "\r" (esc 'e "[J")) (normalize-durations (take)))
     (check-equal? '("start") (map (lambda (m) (log-message-ref m 'STEP)) (received)))))
 
+(test "start-step, finish-step! and fail-step! end steps by call, in any order, as call-with-step does"
+  (let-values ([(out take) (string-output plain-caps 80 (output-options))]
+               [(callback received) (collector)])
+    (let ([raised (condition (make-error) (make-message-condition "boom"))])
+      (parameterize ([current-log-callback callback])
+        (let* ([a (start-step out "Building" "Built" "chez-json")]
+               [b (start-step out "Testing" "Tested" "chez-ansi")])
+          (step-note! b "it broke")
+          (step-log-path! b "/tmp/chez-ansi.log")
+          (fail-step! b raised)
+          (finish-step! a)))
+      (check-equal?
+        (string-append
+          "    Building chez-json\n"
+          "     Testing chez-ansi\n"
+          "      Failed chez-ansi  T\n"
+          "it broke\n"
+          "         Log /tmp/chez-ansi.log\n"
+          "       Built chez-json  T\n")
+        (normalize-durations (take)))
+      (let ([events (received)])
+        (check-equal? '("start" "start" "fail" "finish") (map (lambda (m) (log-message-ref m 'STEP)) events))
+        (check (eq? raised (log-message-ref (caddr events) 'CONDITION)))))))
+
+(test "a step started by call stays in the region until it ends"
+  (let-values ([(out take) (string-output ascii-live-caps 80 (output-options))])
+    (let ([step (start-step out "Building" "Built" "x")])
+      (output-redraw! out)
+      (output-redraw! out)
+      (finish-step! step))
+    (check-equal?
+      (string-append
+        "| " (bold "  Building") " x T"
+        "\r" (esc 'e "[J") "/ " (bold "  Building") " x T"
+        "\r" (esc 'e "[J") (bold "       Built") " x  T\n")
+      (normalize-durations (take)))))
+
+(test "a step ends once: ending it again is refused, and call-with-step leaves alone a step its procedure ended"
+  (let-values ([(out take) (string-output plain-caps 80 (output-options))])
+    (let ([step (start-step out "Building" "Built" "x")])
+      (finish-step! step)
+      (check (assertion-violation? (guard (c [#t c]) (finish-step! step) #f)))
+      (check (assertion-violation? (guard (c [#t c]) (fail-step! step 'boom) #f))))
+    (call-with-step out "Testing" "Tested" "y" (lambda (step) (fail-step! step 'boom)))
+    (check-equal?
+      (string-append
+        "    Building x\n"
+        "       Built x  T\n"
+        "     Testing y\n"
+        "      Failed y  T\n")
+      (normalize-durations (take)))))
+
 (test "each finished step sends its subject, seconds and log path"
   (let-values ([(out take) (string-output plain-caps 80 (output-options))]
                [(callback received) (collector)])
@@ -238,6 +290,12 @@
         (lambda () (call-with-step out 'Building "Built" "x" values))
         (lambda () (call-with-step 'out "Building" "Built" "x" values))
         (lambda () (call-with-step out "Building" "Built" "x" 'proc))
+        (lambda () (start-step out "Building" 'Built "x"))
+        (lambda () (start-step 'out "Building" "Built" "x"))
+        (lambda () (finish-step! 'step))
+        (lambda () (fail-step! 'step 'boom))
+        (lambda () (start-progress! 'out))
+        (lambda () (stop-progress! 'out))
         (lambda () (step-note! 'step "x"))
         (lambda () (output-line! out 'x))
         (lambda () (output-summary! out "Installed" "x" -1))
