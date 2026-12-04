@@ -1,0 +1,85 @@
+name: ci
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-26-intel]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: chez-progress
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-test
+          path: chez-test
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-ansi
+          path: chez-ansi
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-log
+          path: chez-log
+      - uses: jaybonthius/setup-chez-scheme@v1
+      - run: make deps build
+        working-directory: chez-progress
+      - run: make -k test
+        working-directory: chez-progress
+        timeout-minutes: 5
+
+  # The emulator draws the same screen on every runner, and Ghostty takes
+  # long to build, so the screen tests run on one.
+  screen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: chez-progress
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-test
+          path: chez-test
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-ansi
+          path: chez-ansi
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-log
+          path: chez-log
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-libghostty
+          path: chez-libghostty
+          submodules: recursive
+      - name: Zig
+        run: |
+          z=0.16.0
+          mkdir -p "$HOME/zig"
+          curl -fsSL "https://ziglang.org/download/$z/zig-x86_64-linux-$z.tar.xz" | tar xJ --strip-components=1 -C "$HOME/zig"
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            chez-libghostty/build/zig-global-cache
+            chez-libghostty/build/zig-cache
+          key: zig-screen-${{ hashFiles('chez-libghostty/.gitmodules', 'chez-libghostty/vendor/zig-packages/*') }}-${{ github.sha }}
+          restore-keys: zig-screen-${{ hashFiles('chez-libghostty/.gitmodules', 'chez-libghostty/vendor/zig-packages/*') }}-
+      - uses: jaybonthius/setup-chez-scheme@v1
+      - run: make screen-deps
+        working-directory: chez-progress
+        timeout-minutes: 45
+      - run: make -k screen-test
+        working-directory: chez-progress
+        timeout-minutes: 5
